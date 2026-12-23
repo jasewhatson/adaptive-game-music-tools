@@ -2,9 +2,9 @@
 """Bar-exact loop maker with a Logic-tail crossfade and optional extra reverb.
 
 Run with no arguments for the Tkinter audition UI. The original command-line
-workflow is also available; see ``--help``. Set the Logic tail bars to 0 to
-disable the baked tail and the intro fade-in (a 10 ms seam
-crossfade remains to prevent a click).
+workflow is also available; see ``--help``. Logic tail bars controls the
+baked tail, and Original fade-in bars independently controls the intro
+fade (a short seam fade remains to prevent a click).
 
 Requires: pip install numpy soundfile sounddevice
 """
@@ -148,12 +148,15 @@ def make_tracks(source: np.ndarray, sample_rate: int, bpm: float, bars: float,
               reverb_layer_gain: float = 4.0,
               reverb_low_cut_hz: float = 20.0,
               reverb_high_cut_hz: float = 20000.0, *,
+              original_fade_in_bars: float = 0.0,
               eq_cache: list[ReverbEQ] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float | int]]:
     """Render separate source and transition-reverb tracks."""
     if bpm <= 0 or bars <= 0 or beats_per_bar <= 0:
         raise ValueError("BPM, bars, and beats per bar must be positive")
     if start_seconds < 0 or crossfade_bars < 0:
         raise ValueError("Start and crossfade bars must be nonnegative")
+    if not math.isfinite(original_fade_in_bars) or not 0 <= original_fade_in_bars <= bars:
+        raise ValueError("Original fade-in bars must be between 0 and the section length")
     if not 0 <= extra_reverb_wet <= 1 or not 0 <= extra_reverb_decay <= 4:
         raise ValueError("Extra reverb wet must be 0–1 and decay must be 0–4")
     if (reverb_low_cut_hz < 20 or reverb_low_cut_hz >= sample_rate * 0.45
@@ -173,11 +176,14 @@ def make_tracks(source: np.ndarray, sample_rate: int, bpm: float, bars: float,
     spb = beats_per_bar * 60.0 / bpm
     section_frames = round(bars * spb * sample_rate)
     fade_frames = round(crossfade_bars * spb * sample_rate)
+    original_fade_frames = round(original_fade_in_bars * spb * sample_rate)
     ramp_frames = round(extra_reverb_ramp_bars * spb * sample_rate)
     bridge_frames = round(extra_reverb_bridge_bars * spb * sample_rate)
     start_frame = round(start_seconds * sample_rate)
     if fade_frames == 1 or fade_frames >= section_frames:
         raise ValueError("Baked-tail crossfade must be 0, or at least 2 samples and shorter than the section")
+    if original_fade_in_bars > 0 and original_fade_frames < 2:
+        raise ValueError("Original fade-in must be 0 or at least 2 samples")
     if ramp_frames < 2 or ramp_frames >= section_frames:
         raise ValueError("Extra reverb ramp must be at least 2 samples and shorter than the section")
     if bridge_frames < 2 or bridge_frames > section_frames:
@@ -211,9 +217,10 @@ def make_tracks(source: np.ndarray, sample_rate: int, bpm: float, bars: float,
         # A real tail goes on the transition track. The 10 ms de-click blend
         # is part of the original, so it follows the original's mix slider.
         seam_track = baked_transition if fade_frames else original
-        # Restore v1's equal-power intro ramp. Together with baked_wet*cos, this
-        # makes the original and tail sum continuously at the loop boundary.
-        original[:blend_frames] *= np.sin(phase)[:, None]
+        # The musical fade-in is independent of the tail. At zero bars,
+        # retain only a short seam ramp to prevent a discontinuity.
+        intro_frames = original_fade_frames or min(blend_frames, max(2, round(0.01 * sample_rate)))
+        original[:intro_frames] *= np.sin(np.linspace(0.0, math.pi / 2.0, intro_frames))[:, None]
         seam_track[:blend_frames] += baked_wet
         # The tail must start at the same level the original ends on.
         baked_transition[:blend_frames] *= (
@@ -222,8 +229,12 @@ def make_tracks(source: np.ndarray, sample_rate: int, bpm: float, bars: float,
     else:
         # Nothing exists after the section: fade both edges over 5 ms instead.
         blend_frames = 0
-        edge = round(0.005 * sample_rate)
-        original[:edge] *= np.linspace(0.0, 1.0, edge)[:, None]
+        edge = min(section_frames, max(2, round(0.005 * sample_rate)))
+        intro_frames = original_fade_frames or edge
+        if original_fade_frames:
+            original[:intro_frames] *= np.sin(np.linspace(0.0, math.pi / 2.0, intro_frames))[:, None]
+        else:
+            original[:edge] *= np.linspace(0.0, 1.0, edge)[:, None]
         original[-edge:] *= np.linspace(1.0, 0.0, edge)[:, None]
 
     # Optional extra reverb: send rises near the end, generated tail continues
@@ -259,6 +270,7 @@ def make_tracks(source: np.ndarray, sample_rate: int, bpm: float, bars: float,
         "fade_frames": blend_frames,
         "section_seconds": section_frames / sample_rate,
         "fade_seconds": blend_frames / sample_rate,
+        "original_fade_in_seconds": original_fade_frames / sample_rate,
         "reverb_ramp_seconds": ramp_frames / sample_rate,
         "reverb_bridge_seconds": bridge_frames / sample_rate,
         "original_layer_gain": original_layer_gain,
@@ -278,13 +290,14 @@ def make_loop(source: np.ndarray, sample_rate: int, bpm: float, bars: float,
               original_layer_gain: float = 1.0,
               reverb_layer_gain: float = 4.0,
               reverb_low_cut_hz: float = 20.0,
-              reverb_high_cut_hz: float = 20000.0) -> tuple[np.ndarray, dict[str, float | int]]:
+              reverb_high_cut_hz: float = 20000.0, *,
+              original_fade_in_bars: float = 0.0) -> tuple[np.ndarray, dict[str, float | int]]:
     original, reverb, baked_transition, info = make_tracks(
         source, sample_rate, bpm, bars, beats_per_bar, start_seconds,
         crossfade_bars, preserve_level, extra_reverb_wet, extra_reverb_decay,
         extra_reverb_ramp_bars, extra_reverb_bridge_bars, original_layer_gain,
         reverb_layer_gain,
-        reverb_low_cut_hz, reverb_high_cut_hz,
+        reverb_low_cut_hz, reverb_high_cut_hz, original_fade_in_bars=original_fade_in_bars,
     )
     return original + reverb + baked_transition, info
 
@@ -306,7 +319,7 @@ class LoopMakerUI:
         self.variables = {
             "bpm": tk.StringVar(value="80"), "bars": tk.StringVar(value="8"),
             "beats": tk.StringVar(value="4"), "start": tk.StringVar(value="0"),
-            "baked": tk.StringVar(value="1"), "ramp": tk.StringVar(value="2"),
+            "baked": tk.StringVar(value="1"), "original_fade": tk.StringVar(value="0"), "ramp": tk.StringVar(value="2"),
             "bridge": tk.StringVar(value="6"), "wet": tk.StringVar(value="1"),
             "decay": tk.StringVar(value="4"), "original_gain": tk.StringVar(value="1"),
             "low_cut": tk.StringVar(value="20"), "high_cut": tk.StringVar(value="20000"),
@@ -328,6 +341,7 @@ class LoopMakerUI:
         entries = [
             ("Tempo (BPM)", "bpm"), ("Section bars", "bars"), ("Beats / bar", "beats"),
             ("Start offset (sec)", "start"), ("Baked Logic tail blend (bars)", "baked"),
+            ("Original fade-in bars", "original_fade"),
             ("Extra reverb build (bars)", "ramp"), ("Extra reverb fade at start (bars)", "bridge"),
             ("Extra reverb amount (0–1)", "wet"), ("Extra reverb decay (0–1)", "decay"),
             ("Original layer level (0–1)", "original_gain"),
@@ -372,6 +386,7 @@ class LoopMakerUI:
             "bpm": float(v["bpm"].get()), "bars": float(v["bars"].get()),
             "beats_per_bar": int(v["beats"].get()), "start_seconds": float(v["start"].get()),
             "crossfade_bars": float(v["baked"].get()),
+            "original_fade_in_bars": float(v["original_fade"].get()),
             "extra_reverb_ramp_bars": float(v["ramp"].get()),
             "extra_reverb_bridge_bars": float(v["bridge"].get()),
             "extra_reverb_wet": float(v["wet"].get()),
@@ -583,7 +598,7 @@ class TrackLoopMakerUI:
         self.eq_max = 20000.0
         self.values = {k: tk.StringVar(value=v) for k, v in {
             "bpm": "80", "bars": "8", "beats": "4", "start": "0",
-            "baked": "0", "ramp": "2", "bridge": "6", "wet": "1", "decay": "4",
+            "baked": "0", "original_fade": "0", "ramp": "2", "bridge": "6", "wet": "1", "decay": "4",
             "low": "2000", "high": "5000",
         }.items()}
         self.eq_positions = {key: tk.DoubleVar(value=math.log10(float(self.values[key].get())))
@@ -638,7 +653,8 @@ class TrackLoopMakerUI:
             ("Bars", "bars", "Number of bars in the repeating section (> 0). Excludes any bounced tail."),
             ("Beats/bar", "beats", "Beats per bar (positive whole number). For example, 4 for 4/4."),
             ("Start sec", "start", "Offset in seconds (0 or greater) from the beginning of the loaded WAV."),
-            ("Logic tail bars", "baked", "Length of the extra bounced audio after the section, in bars. 0 disables the tail. A positive value must be shorter than the section, and that much extra audio must exist in the WAV."),
+            ("Logic tail bars", "baked", "Length of the extra bounced audio after the section that fades out over the intro, in bars. 0 disables the tail. A positive value must be shorter than the section, and that much extra audio must exist in the WAV."),
+            ("Original fade-in bars", "original_fade", "Independent fade-in of the original audio at the loop start, from 0 to the section length in bars. 0 gives full level after the short seam fade. The bounced tail and the playback/seek de-click fade are controlled separately."),
             ("Reverb build bars", "ramp", "Length in bars of the rising reverb send at the end. Must be positive and shorter than the section."),
             ("Intro bridge bars", "bridge", "Length in bars of the generated reverb continuation at the start. Must be positive and at most the section length."),
             ("Reverb wet 0–1", "wet", "Generated reverb amount from 0 (off) to 1 (full). Use Reverb mix to adjust the built reverb live."),
@@ -737,6 +753,7 @@ class TrackLoopMakerUI:
             bpm=float(v["bpm"].get()), bars=float(v["bars"].get()),
             beats_per_bar=int(v["beats"].get()), start_seconds=float(v["start"].get()),
             crossfade_bars=float(v["baked"].get()),
+            original_fade_in_bars=float(v["original_fade"].get()),
             extra_reverb_ramp_bars=float(v["ramp"].get()),
             extra_reverb_bridge_bars=float(v["bridge"].get()),
             extra_reverb_wet=float(v["wet"].get()),
@@ -846,7 +863,8 @@ class TrackLoopMakerUI:
             self.built_bars = settings["bars"]
             self.baked_fade_frames = int(info["fade_frames"]) if settings["crossfade_bars"] > 0 else 0
             self.baked_scale.configure(state="normal" if self.baked_fade_frames else "disabled")
-            self.build_status.set("Bounced tail enabled." if self.baked_fade_frames else "Bounced tail off (Logic tail bars = 0).")
+            tail_status = "Bounced tail enabled." if self.baked_fade_frames else "Bounced tail off (Logic tail bars = 0)."
+            self.build_status.set(f"{tail_status} Original fade-in: {settings['original_fade_in_bars']:g} bar(s).")
             self.eq_status.set("EQ applied live to generated reverb." if self.eq_cache else "Generated reverb is off (Reverb wet = 0).")
             self.position = 0
             self._update_mix()
@@ -1104,13 +1122,14 @@ def run_cli(args: argparse.Namespace) -> int:
         args.crossfade_bars, not args.no_level_match, args.extra_reverb_wet,
         args.extra_reverb_decay, args.extra_reverb_ramp_bars, args.extra_reverb_bridge_bars,
         args.original_layer_gain, args.reverb_layer_gain,
-        args.reverb_low_cut_hz, args.reverb_high_cut_hz,
+        args.reverb_low_cut_hz, args.reverb_high_cut_hz, original_fade_in_bars=args.original_fade_in_bars,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     sf.write(args.output, loop, sample_rate, subtype="PCM_24")
     print(f"Wrote: {args.output}")
     print(f"Loop: {info['section_seconds']:.6f}s, {args.bars:g} bars at {args.bpm:g} BPM")
     print(f"Baked Logic tail blend: {info['fade_seconds']:.3f}s")
+    print(f"Original fade-in: {info['original_fade_in_seconds']:.3f}s")
     print(f"Extra reverb build/fade: {info['reverb_ramp_seconds']:.3f}s / {info['reverb_bridge_seconds']:.3f}s")
     print(f"Reverb cuts: {info['reverb_low_cut_hz']:g} Hz / {info['reverb_high_cut_hz']:g} Hz")
     return 0
@@ -1126,6 +1145,8 @@ def main() -> int:
     parser.add_argument("--start", type=float, default=0.0)
     parser.add_argument("--crossfade-bars", type=float, default=1.0,
                         help="Logic tail blend in bars; 0 disables it (default: 1.0)")
+    parser.add_argument("--original-fade-in-bars", type=float, default=0.0,
+                        help="Independent original audio fade-in in bars; 0 keeps only the short seam fade (default: 0)")
     parser.add_argument("--extra-reverb-wet", type=float, default=1.0)
     parser.add_argument("--extra-reverb-decay", type=float, default=4.0)
     parser.add_argument("--extra-reverb-ramp-bars", type=float, default=2.0)

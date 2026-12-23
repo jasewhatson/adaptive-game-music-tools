@@ -2,7 +2,7 @@
 
 A small Python app that turns a WAV bounced from any DAW (Logic Pro, Ableton Live, FL Studio, Reaper and so on) into a bar-exact, seamlessly repeating loop, with an optional reverb that carries the end of the section over into the start.
 
-![Original Loop Maker window](loopmarker.png)
+![Original Loop Maker window](loopmaker.png)
 
 ## The problem it solves
 
@@ -70,7 +70,8 @@ Changes to the text fields need **Build / Preview** again (or press Enter in a f
 |---|---|---|
 | Tempo BPM, Bars, Beats/bar | Define the loop length | 80, 8, 4 |
 | Start sec | Where the section begins in the file | 0 |
-| Logic tail bars | Length of the bounced-tail crossfade (0 turns it off) | 0 |
+| Logic tail bars | Length of the bounced audio that fades out over the intro (0 turns it off) | 0 |
+| Original fade-in bars | Independent fade-in duration for the original audio (0 keeps only the short seam fade) | 0 |
 | Reverb build bars | How much of the end feeds the reverb | 2 |
 | Intro bridge bars | How long the reverb carries into the start | 6 |
 | Reverb wet (0–1) | Amount of generated reverb | 1 |
@@ -97,16 +98,18 @@ To hear the effect of High cut, set Original audio mix and Bounced audio tail to
 
 ```bash
 python loop-maker/music_loop_maker.py input.wav loop.wav --bpm 80 --bars 8 \
-    --crossfade-bars 1 --reverb-layer-gain 2
+    --crossfade-bars 1 --original-fade-in-bars 0 --reverb-layer-gain 2
 ```
 
 The command-line defaults differ from the window: tail 1 bar, low cut 20 Hz, high cut 20000 Hz, original 1.0, reverb 4.0. Run `python loop-maker/music_loop_maker.py --help` for all options.
 
 ## How the loop join works
 
-**With a bounced tail** (tail bars above 0), the audio after the section is laid over the intro. The tail fades out on a cosine curve while the intro fades in on a sine curve (an equal-power crossfade). The tail's level is gently adjusted to suit the intro (at most ±25%; `--no-level-match` turns this off).
+**With a bounced tail** (tail bars above 0), the audio after the section is laid over the intro and fades out on a cosine curve. Its level is gently adjusted to suit the intro (at most ±25%; `--no-level-match` turns this off).
 
-**With tail bars at 0**, a 10 ms crossfade removes the click without an audible fade. If the file ends exactly where the section does, both edges are faded over 5 ms instead.
+**Original fade-in bars** sets the duration of the original track's independent sine-shaped fade-in. It defaults to 0, so even a long bounced tail is accompanied by a full-volume original after the short seam fade. Set the original fade-in and Logic tail bars to the same positive duration to create an equal-power crossfade.
+
+**With tail bars at 0**, a short seam crossfade removes the click. If the file ends exactly where the section does, the default seam fades are 5 ms at each end. Starting playback or seeking also uses a separate 10 ms de-click fade.
 
 ## The reverb algorithm
 
