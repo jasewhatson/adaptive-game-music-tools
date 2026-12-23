@@ -2,7 +2,7 @@
 
 A small Python app that turns a WAV bounced from any DAW (Logic Pro, Ableton Live, FL Studio, Reaper and so on) into a bar-exact, seamlessly repeating loop, with an optional reverb that carries the end of the section over into the start.
 
-![Loop maker window](loopmarker.png)
+![Original Loop Maker window](loopmarker.png)
 
 ## The problem it solves
 
@@ -16,48 +16,21 @@ The app cuts the section to an exact length from tempo and bar count, carries th
 
 ## Run the GUI
 
-You need Python 3 with Tkinter. Open a terminal in the folder that holds `loop_maker.py`.
-
-### First-time setup
-
-**macOS (Homebrew)**
-
-```bash
-brew install python python-tk
-python3 -m venv .venv
-source .venv/bin/activate
-pip install numpy soundfile sounddevice
-```
-
-**Windows (PowerShell, with Python from python.org)**
-
-```powershell
-py -m venv .venv
-.venv\Scripts\python -m pip install numpy soundfile sounddevice
-```
-
-**Linux (Debian or Ubuntu)**
-
-```bash
-sudo apt install python3-venv python3-tk libportaudio2
-python3 -m venv .venv
-source .venv/bin/activate
-pip install numpy soundfile sounddevice
-```
+Follow the [repository setup guide](../README.md) to create the shared virtual environment with Python and Tkinter.
 
 ### Start the app
 
-macOS and Linux:
+From the repository root on macOS and Linux:
 
 ```bash
 source .venv/bin/activate
-python3 loop_maker.py
+python loop-maker/music_loop_maker.py
 ```
 
 Windows:
 
 ```powershell
-.venv\Scripts\python loop_maker.py
+.venv\Scripts\python loop-maker\music_loop_maker.py
 ```
 
 Run it with **no arguments** to open the window.
@@ -88,10 +61,10 @@ The window says "Logic" in places (**Open Logic Bounce…**, **Logic tail bars**
 1. Click **Open Logic Bounce…**
 2. Set the tempo, bars and reverb settings.
 3. Click **Build / Preview**, then **Play**. Click any bar to jump to it.
-4. Adjust the mix sliders while it plays.
+4. Adjust the mix and EQ sliders while it plays.
 5. Click **Save Mixed Loop…** to write a 24-bit WAV.
 
-Changes to the text fields need **Build / Preview** again. The sliders apply immediately.
+Changes to the text fields need **Build / Preview** again (or press Enter in a field). The window shows when settings are waiting to be applied. Mix and EQ sliders apply while playback continues. Hover over any control or diagram for its tooltip, including the disabled bounced-tail control.
 
 | Setting | Meaning | Default |
 |---|---|---|
@@ -102,23 +75,32 @@ Changes to the text fields need **Build / Preview** again. The sliders apply imm
 | Intro bridge bars | How long the reverb carries into the start | 6 |
 | Reverb wet (0–1) | Amount of generated reverb | 1 |
 | Decay (0–4) | Reverb length | 4 |
-| Low cut / High cut Hz | Tone of the generated reverb only | 2000 / 5000 |
+| Low cut / High cut | Live logarithmic frequency sliders for the generated reverb. Each filter has a 12 dB/octave stopband slope and is approximately −3 dB at its cutoff. High cut must stay above low cut. | 2000 / 5000 Hz |
 | Original audio mix | 0–100% | **0%** |
 | Reverb mix | 0–800% | 400% |
-| Bounced audio tail | 0–100% | 100% |
+| Bounced audio tail | Level of the extra audio after the section. Enabled after building with Logic tail bars above 0. | 100% |
 
 **Raise Original audio mix before saving a normal loop.** At 0% the file holds only the reverb and any bounced tail.
 
-The reverb graph is zoomed to fill its height. Check the "zoomed ×" figure before judging loudness from it.
+To audition the bounced tail by itself, set Original audio mix and Reverb mix to 0%, build with Logic tail bars above 0, and play from bar 1. The slider reaches its selected level within the first 10 ms to preserve a smooth loop join.
+
+To hear the effect of High cut, set Original audio mix and Bounced audio tail to 0%, lower the Low cut to 20 Hz, and compare High cut at 1000 Hz and 10000 Hz while the loop plays. The reverb already has some treble damping, so the difference between higher cutoffs can be subtle.
+
+### Waveforms and spectrum
+
+- Green shows the original audio, blue shows the bounced tail, and purple shows the generated reverb. Each waveform reflects its mix gain and any final peak protection. The peak in dBFS and vertical zoom factor appear above each lane.
+- The amber line over the purple waveform shows the filtered stereo reverb spectrum at the playback cursor. The bottom axis shows logarithmic frequency in Hz, the right axis shows dBFS, and the dashed LC and HC lines mark the selected cutoffs.
+- Click any waveform at a bar marker to seek to that bar. During playback the spectrum and cursors refresh approximately 20 times per second. With playback stopped, the spectrum reflects the current cursor position and EQ.
+- EQ adjustments reuse the cached reverb and apply a short audio crossfade when the filtered result is ready. Save Mixed Loop includes the latest selected EQ even if an update is still processing.
 
 ## Command line
 
 ```bash
-python3 loop_maker.py input.wav loop.wav --bpm 80 --bars 8 \
+python loop-maker/music_loop_maker.py input.wav loop.wav --bpm 80 --bars 8 \
     --crossfade-bars 1 --reverb-layer-gain 2
 ```
 
-The command-line defaults differ from the window: tail 1 bar, low cut 20 Hz, high cut 20000 Hz, original 1.0, reverb 4.0. Run `python3 loop_maker.py --help` for all options.
+The command-line defaults differ from the window: tail 1 bar, low cut 20 Hz, high cut 20000 Hz, original 1.0, reverb 4.0. Run `python loop-maker/music_loop_maker.py --help` for all options.
 
 ## How the loop join works
 
@@ -135,7 +117,7 @@ The reverb is a feedback delay network, rendered to an impulse response and appl
 3. **Decay.** Each line's feedback gain is `10^(-3 × delay / (sample_rate × RT60))`, so all lines fade at the same rate. RT60 (the time to drop by 60 dB) is the larger of `0.5 + 1.5 × decay` seconds and the intro bridge length.
 4. **Damping.** A 3-point average (¼, ½, ¼) in the feedback path removes a little more treble on each pass. No random noise is used.
 5. **Stereo.** Two different sign patterns across the delay lines give the left and right outputs, with a little crossfeed from the input (0.22).
-6. **Tone.** Your low and high cuts are applied offline without phase shift, plus a fixed gentle treble rolloff from about 4.5 kHz.
+6. **Tone.** The low and high cuts use zero-phase second-order Butterworth magnitude responses with 12 dB/octave stopband slopes, plus a fixed gentle treble rolloff from about 4.5 kHz. The GUI caches the reverb spectrum, so adjusting the cuts does not rerun the echo network.
 7. **Wrap-around.** Reverb during the build stays at the end of the loop. What rings on past the end is added to the start and faded out over the *bridge* bars. This is why the reverb continues across the join.
 
 ## Limitations

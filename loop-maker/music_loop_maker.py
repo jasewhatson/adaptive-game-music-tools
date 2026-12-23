@@ -11,6 +11,8 @@ Requires: pip install numpy soundfile sounddevice
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import math
 from pathlib import Path
 import sys
@@ -57,9 +59,8 @@ def _echo_network_ir(frames: int, sample_rate: int, rt60: float) -> np.ndarray:
     return echoes @ np.stack([left, right], axis=1)
 
 
-def _extra_reverb(send: np.ndarray, sample_rate: int, decay: float,
-                  low_cut_hz: float, high_cut_hz: float,
-                  bridge_seconds: float) -> np.ndarray:
+def _reverb_spectrum(send: np.ndarray, sample_rate: int, decay: float,
+                     bridge_seconds: float) -> np.ndarray:
     """Stereo reverb via FFT convolution with an echo-network IR."""
     # Keep an IR alive across the chosen intro bridge, even when the bridge
     # exceeds the decay slider's nominal room size.
@@ -88,15 +89,52 @@ def _extra_reverb(send: np.ndarray, sample_rate: int, decay: float,
     # Offline zero-phase tone shaping for the generated reverb bus. The added
     # gentle air rolloff makes the late reflections softer;
     # the user's high-cut remains the stronger adjustable ceiling.
-    spectrum = np.fft.rfft(result, axis=0)
     freqs = np.fft.rfftfreq(len(result), 1.0 / sample_rate)
-    low = float(np.clip(low_cut_hz, 20.0, sample_rate * 0.45))
-    high = float(np.clip(high_cut_hz, low * 1.1, sample_rate * 0.49))
+    air_rolloff = 1.0 / np.sqrt(1.0 + (freqs / 4500.0) ** 2)
+    return np.fft.rfft(result, axis=0) * air_rolloff[:, None]
+
+
+def _eq_response(freqs, low, high):
     hp = 1.0 / np.sqrt(1.0 + (low / np.maximum(freqs, 1.0)) ** 4)
     lp = 1.0 / np.sqrt(1.0 + (freqs / high) ** 4)
-    air_rolloff = 1.0 / np.sqrt(1.0 + (freqs / 4500.0) ** 2)
-    result = np.fft.irfft(spectrum * (hp * lp * air_rolloff)[:, None], n=len(result), axis=0)
-    return result
+    return hp * lp
+
+
+def _spectrum_db(audio, sample_rate, position, window, upper, points):
+    indices = (position - len(window) // 2 + np.arange(len(window))) % len(audio)
+    windowed = audio[indices] * window[:, None]
+    amplitudes = 2 * np.abs(np.fft.rfft(windowed, axis=0)) / window.sum()
+    amplitude = np.sqrt(np.mean(amplitudes ** 2, axis=1))
+    freqs = np.fft.rfftfreq(len(window), 1 / sample_rate)
+    display_freqs = np.geomspace(20, upper, points)
+    # Interpolate sparse low bins, but retain narrow high-frequency peaks
+    # when several FFT bins fall inside a single logarithmic display pixel.
+    display = np.interp(display_freqs, freqs, amplitude)
+    valid = (freqs >= 20) & (freqs <= upper)
+    bins = np.rint(np.log(freqs[valid] / 20) / math.log(upper / 20) * (points - 1)).astype(int)
+    np.maximum.at(display, bins, amplitude[valid])
+    return 20 * np.log10(np.maximum(display, 1e-5))
+
+
+@dataclass
+class ReverbEQ:
+    spectrum: np.ndarray
+    sample_rate: int
+    section_frames: int
+    ramp_frames: int
+    bridge_frames: int
+    wet: float
+
+    def render(self, low, high):
+        length = self.section_frames + self.bridge_frames
+        freqs = np.fft.rfftfreq(length, 1.0 / self.sample_rate)
+        response = _eq_response(freqs, low, high)
+        audio = np.fft.irfft(self.spectrum * response[:, None], n=length, axis=0)
+        reverb = np.zeros((self.section_frames, 2), dtype=np.float64)
+        reverb[-self.ramp_frames:] += audio[self.section_frames - self.ramp_frames:self.section_frames] * self.wet
+        bridge_gain = np.cos(np.linspace(0.0, math.pi / 2.0, self.bridge_frames)) ** 2
+        reverb[:self.bridge_frames] += audio[self.section_frames:] * (self.wet * bridge_gain)[:, None]
+        return reverb
 
 
 def make_tracks(source: np.ndarray, sample_rate: int, bpm: float, bars: float,
@@ -109,7 +147,8 @@ def make_tracks(source: np.ndarray, sample_rate: int, bpm: float, bars: float,
               original_layer_gain: float = 1.0,
               reverb_layer_gain: float = 4.0,
               reverb_low_cut_hz: float = 20.0,
-              reverb_high_cut_hz: float = 20000.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float | int]]:
+              reverb_high_cut_hz: float = 20000.0, *,
+              eq_cache: list[ReverbEQ] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float | int]]:
     """Render separate source and transition-reverb tracks."""
     if bpm <= 0 or bars <= 0 or beats_per_bar <= 0:
         raise ValueError("BPM, bars, and beats per bar must be positive")
@@ -202,24 +241,12 @@ def make_tracks(source: np.ndarray, sample_rate: int, bpm: float, bars: float,
         release = min(round(0.05 * sample_rate), ramp_frames // 2)
         release_gain = np.cos(np.linspace(0.0, math.pi / 2.0, release)) ** 2
         send[section_frames - release:section_frames] *= release_gain[:, None]
-        wet = _extra_reverb(send, sample_rate, extra_reverb_decay,
-                            reverb_low_cut_hz, reverb_high_cut_hz,
-                            bridge_frames / sample_rate)
-        # Add generated reverb to its own track. It builds at the end and
-        # fades across the start bridge, extending the Logic tail when the
-        # original has a slow fade-in.
-        # The send envelope already rises over this ramp; applying another
-        # rising gain here would make the tail far quieter at the end than at
-        # the loop start. Keeping this gain steady makes the generated tail
-        # meet its own continuation across the seam.
-        reverb[section_frames - ramp_frames:section_frames] += (
-            wet[section_frames - ramp_frames:section_frames] * extra_reverb_wet
-        )
-        bridge_phase = np.linspace(0.0, math.pi / 2.0, bridge_frames, endpoint=True)
-        bridge_gain = np.cos(bridge_phase) ** 2
-        reverb[:bridge_frames] += (
-            wet[section_frames:section_frames + bridge_frames] * (extra_reverb_wet * bridge_gain)[:, None]
-        )
+        cache = ReverbEQ(_reverb_spectrum(send, sample_rate, extra_reverb_decay,
+                                         bridge_frames / sample_rate),
+                         sample_rate, section_frames, ramp_frames, bridge_frames, extra_reverb_wet)
+        reverb = cache.render(reverb_low_cut_hz, reverb_high_cut_hz)
+        if eq_cache is not None:
+            eq_cache.append(cache)
 
     peak = float(np.max(np.abs(original * original_layer_gain + reverb * reverb_layer_gain + baked_transition))) if original.size else 0.0
     output_gain = min(1.0, 0.999 / peak) if peak > 0 else 1.0
@@ -482,30 +509,88 @@ class LoopMakerUI:
             self.playhead_id = c.create_line(15, 30, 15, plot_bottom, fill="#ffe66d", width=2, state="hidden")
 
 
+class Tooltip:
+    """Delayed hover help, including labels beside disabled widgets."""
+
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.timer = None
+        self.window = None
+        widget.bind("<Enter>", self.schedule, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+        widget.bind("<Destroy>", self.hide, add="+")
+
+    def schedule(self, _event=None):
+        self.hide()
+        self.timer = self.widget.after(450, self.show)
+
+    def show(self):
+        self.timer = None
+        if not self.widget.winfo_exists():
+            return
+        text = self.text() if callable(self.text) else self.text
+        self.window = tk.Toplevel(self.widget)
+        self.window.wm_overrideredirect(True)
+        label = tk.Label(self.window, text=text, justify="left", wraplength=330,
+                         bg="#263648", fg="#f0f5fa", padx=10, pady=7)
+        label.pack()
+        self.window.update_idletasks()
+        x = min(self.widget.winfo_pointerx() + 14,
+                self.widget.winfo_screenwidth() - self.window.winfo_reqwidth() - 8)
+        y = self.widget.winfo_pointery() + 20
+        if y + self.window.winfo_reqheight() > self.widget.winfo_screenheight():
+            y = self.widget.winfo_pointery() - self.window.winfo_reqheight() - 10
+        self.window.wm_geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    def hide(self, _event=None):
+        if self.timer is not None:
+            self.widget.after_cancel(self.timer)
+            self.timer = None
+        if self.window is not None:
+            self.window.destroy()
+            self.window = None
+
+
 class TrackLoopMakerUI:
-    """Two-lane audition UI with bar-quantized click-to-seek."""
+    """Three-track audition UI with live reverb EQ and frequency analysis."""
+
     def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("Music Loop Maker — Original / Reverb")
-        root.geometry("1060x840")
+        root.title("Music Loop Maker — Original / Bounced Tail / Reverb")
+        root.geometry("1060x900")
+        root.minsize(760, 730)
         self.input_path = None
         self.audio = None
         self.sample_rate = 0
-        self.original = None
-        self.reverb = None
-        self.baked_transition = None
-        self.mix = None
+        self.original = self.reverb = self.baked_transition = self.mix = None
+        self.lane_audio = (None, None, None)
         self.stream = None
         self.playing = False
         self.position = 0
         self.fade_left = 0
+        self.previous_mix = None
+        self.crossfade_left = 0
         self.lock = threading.Lock()
         self.playheads = []
+        self.built_bars = 0
+        self.eq_cache = None
+        self.eq_job = None
+        self.applied_eq = None
+        self.eq_error = None
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.eq_max = 20000.0
         self.values = {k: tk.StringVar(value=v) for k, v in {
             "bpm": "80", "bars": "8", "beats": "4", "start": "0",
-            "baked": "0", "ramp": "2", "bridge": "6", "wet": "1",
-            "decay": "4", "low": "2000", "high": "5000",
+            "baked": "0", "ramp": "2", "bridge": "6", "wet": "1", "decay": "4",
+            "low": "2000", "high": "5000",
         }.items()}
+        self.eq_positions = {key: tk.DoubleVar(value=math.log10(float(self.values[key].get())))
+                             for key in ("low", "high")}
+        self.eq_scales = {}
+        self.eq_labels = {key: tk.StringVar(value=f"{float(self.values[key].get()):g} Hz")
+                          for key in ("low", "high")}
         self.original_mix = tk.DoubleVar(value=0.0)
         self.reverb_mix = tk.DoubleVar(value=4.0)
         self.baked_mix = tk.DoubleVar(value=1.0)
@@ -513,62 +598,138 @@ class TrackLoopMakerUI:
         self.reverb_pct = tk.StringVar(value="400%")
         self.baked_pct = tk.StringVar(value="100%")
         self.baked_fade_frames = 0
-        self.status = tk.StringVar(value="Open the Logic bounce, build the tracks, then click a bar to jump.")
+        self.build_status = tk.StringVar(value="Build / Preview applies timing and reverb settings.")
+        self.eq_status = tk.StringVar(value="EQ applies live to generated reverb.")
+        self.status = tk.StringVar(value="Open a bounce, set timing and build the loop.")
+        self.tooltips = []
+        self.spectrum_size = 8192
+        self.spectrum_window = np.hanning(self.spectrum_size)
         self._build_ui()
+        for key, value in self.values.items():
+            if key not in ("low", "high"):
+                value.trace_add("write", self._settings_changed)
+        self.timer = root.after(50, self._tick)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def _tip(self, text, *widgets):
+        for widget in widgets:
+            self.tooltips.append(Tooltip(widget, text))
+
+    def _button(self, parent, text, command, tip, **pack):
+        button = ttk.Button(parent, text=text, command=command)
+        button.pack(**pack)
+        self._tip(tip, button)
+        return button
 
     def _build_ui(self):
         main = ttk.Frame(self.root, padding=12)
         main.pack(fill="both", expand=True)
-        top = ttk.Frame(main); top.pack(fill="x")
-        ttk.Button(top, text="Open Logic Bounce…", command=self.open_file).pack(side="left")
-        self.filename = ttk.Label(top, text="No file selected"); self.filename.pack(side="left", padx=10)
-        box = ttk.LabelFrame(main, text="Timing, tail, and reverb", padding=8)
-        box.pack(fill="x", pady=8)
+        top = ttk.Frame(main)
+        top.pack(fill="x")
+        self._button(top, "Open Logic Bounce…", self.open_file,
+                     "Load a mono or stereo WAV bounced from your DAW. Include extra audio after the section if you want a bounced tail.",
+                     side="left")
+        self.filename = ttk.Label(top, text="No file selected")
+        self.filename.pack(side="left", padx=10)
+        box = ttk.LabelFrame(main, text="Timing, tail, and reverb", padding=6)
+        box.pack(fill="x", pady=5)
         fields = [
-            ("Tempo BPM", "bpm"), ("Bars", "bars"), ("Beats/bar", "beats"), ("Start sec", "start"),
-            ("Logic tail bars", "baked"), ("Reverb build bars", "ramp"),
-            ("Intro bridge bars", "bridge"), ("Reverb wet 0–1", "wet"),
-            ("Decay 0–4", "decay"),
-            ("Reverb low cut Hz", "low"), ("Reverb high cut Hz", "high"),
+            ("Tempo BPM", "bpm", "Tempo in beats per minute (> 0). Match your DAW to produce a bar-exact loop."),
+            ("Bars", "bars", "Number of bars in the repeating section (> 0). Excludes any bounced tail."),
+            ("Beats/bar", "beats", "Beats per bar (positive whole number). For example, 4 for 4/4."),
+            ("Start sec", "start", "Offset in seconds (0 or greater) from the beginning of the loaded WAV."),
+            ("Logic tail bars", "baked", "Length of the extra bounced audio after the section, in bars. 0 disables the tail. A positive value must be shorter than the section, and that much extra audio must exist in the WAV."),
+            ("Reverb build bars", "ramp", "Length in bars of the rising reverb send at the end. Must be positive and shorter than the section."),
+            ("Intro bridge bars", "bridge", "Length in bars of the generated reverb continuation at the start. Must be positive and at most the section length."),
+            ("Reverb wet 0–1", "wet", "Generated reverb amount from 0 (off) to 1 (full). Use Reverb mix to adjust the built reverb live."),
+            ("Decay 0–4", "decay", "Controls the reverb decay time. Higher values give a longer ring-out; the intro bridge sets a minimum decay time."),
         ]
-        for i, (label, key) in enumerate(fields):
+        for i, (label, key, tip) in enumerate(fields):
             row, col = divmod(i, 4)
-            cell = ttk.Frame(box); cell.grid(row=row, column=col, sticky="ew", padx=4, pady=3)
-            ttk.Label(cell, text=label).pack(anchor="w")
-            ttk.Entry(cell, width=13, textvariable=self.values[key]).pack(anchor="w")
+            cell = ttk.Frame(box)
+            cell.grid(row=row, column=col, sticky="ew", padx=4, pady=2)
+            title = ttk.Label(cell, text=label)
+            title.pack(anchor="w")
+            entry = ttk.Entry(cell, width=13, textvariable=self.values[key])
+            entry.pack(anchor="w")
+            entry.bind("<Return>", lambda _event: self.build())
+            self._tip(tip + " Click Build / Preview or press Enter to apply.", cell, title, entry)
             box.columnconfigure(col, weight=1)
-        mixes = ttk.Frame(box)
-        mixes.grid(row=3, column=0, columnspan=4, sticky="ew", padx=4, pady=(8, 2))
+        eq = ttk.LabelFrame(main, text="Generated reverb EQ — live", padding=5)
+        eq.pack(fill="x", pady=3)
+        eq.columnconfigure(1, weight=1)
+        for row, (key, title, direction) in enumerate((
+                ("low", "Low cut", "below"), ("high", "High cut", "above"))):
+            label = ttk.Label(eq, text=title)
+            label.grid(row=row, column=0, sticky="w", padx=(0, 8))
+            scale = ttk.Scale(eq, from_=math.log10(20), to=math.log10(self.eq_max),
+                              variable=self.eq_positions[key],
+                              command=lambda value, key=key: self._eq_changed(key, value))
+            scale.grid(row=row, column=1, sticky="ew", padx=4)
+            readout = ttk.Label(eq, textvariable=self.eq_labels[key], width=10)
+            readout.grid(row=row, column=2, sticky="e")
+            self.eq_scales[key] = scale
+            self._tip(f"Attenuates generated reverb frequencies {direction} the cutoff. "
+                      "Second-order Butterworth response, approximately −3 dB at the cutoff and "
+                      "12 dB/octave in the stopband. Applies live. The separate fixed air rolloff "
+                      "adds 6 dB/octave of treble attenuation above about 4.5 kHz. "
+                      "Range: 20 Hz to the audio's supported upper limit.",
+                      label, scale, readout)
+        ttk.Label(eq, textvariable=self.eq_status).grid(row=2, column=0, columnspan=3, sticky="w")
+        mixes = ttk.Frame(main)
+        mixes.pack(fill="x", pady=4)
         mixes.columnconfigure(1, weight=1)
         mixes.columnconfigure(4, weight=1)
-        ttk.Label(mixes, text="Original audio mix").grid(row=0, column=0, sticky="w", padx=(0, 6))
-        ttk.Scale(mixes, from_=0.0, to=1.0, variable=self.original_mix,
-                  command=self._mix_changed)\
-            .grid(row=0, column=1, sticky="ew", padx=4)
-        ttk.Label(mixes, textvariable=self.original_pct, width=5).grid(row=0, column=2, padx=(2, 18))
-        ttk.Label(mixes, text="Reverb mix").grid(row=0, column=3, sticky="w", padx=(0, 6))
-        ttk.Scale(mixes, from_=0.0, to=8.0, variable=self.reverb_mix,
-                  command=self._mix_changed)\
-            .grid(row=0, column=4, sticky="ew", padx=4)
-        ttk.Label(mixes, textvariable=self.reverb_pct, width=5).grid(row=0, column=5, padx=(2, 0))
-        ttk.Label(mixes, text="Bounced audio tail").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=(6, 0))
-        ttk.Scale(mixes, from_=0.0, to=1.0, variable=self.baked_mix,
-                  command=self._mix_changed).grid(row=1, column=1, columnspan=4, sticky="ew", padx=4, pady=(6, 0))
-        ttk.Label(mixes, textvariable=self.baked_pct, width=5).grid(row=1, column=5, padx=(2, 0), pady=(6, 0))
-        buttons = ttk.Frame(main); buttons.pack(fill="x", pady=4)
-        ttk.Button(buttons, text="Build / Preview", command=self.build).pack(side="left")
-        ttk.Button(buttons, text="Play", command=self.play).pack(side="left", padx=5)
-        ttk.Button(buttons, text="Stop", command=self.stop).pack(side="left")
-        ttk.Button(buttons, text="Save Mixed Loop…", command=self.save).pack(side="right")
-        self.original_canvas = tk.Canvas(main, height=110, background="#101923", highlightthickness=0)
-        self.original_canvas.pack(fill="x", pady=(8, 3))
-        self.reverb_canvas = tk.Canvas(main, height=220, background="#101923", highlightthickness=0)
-        self.reverb_canvas.pack(fill="both", expand=True, pady=3)
-        self.root.geometry("1060x980")
-        for canvas in (self.original_canvas, self.reverb_canvas):
+        controls = [
+            (0, 0, "Original audio mix", self.original_mix, self.original_pct, 1.0,
+             "Original section level, 0–100%. At 0% only the transition tracks are audible."),
+            (0, 3, "Reverb mix", self.reverb_mix, self.reverb_pct, 8.0,
+             "Generated reverb level, 0–800%. 100% is unity gain; higher values amplify it."),
+            (1, 0, "Bounced audio tail", self.baked_mix, self.baked_pct, 1.0, self._tail_tip),
+        ]
+        for row, col, title, var, pct, maximum, tip in controls:
+            label = ttk.Label(mixes, text=title)
+            label.grid(row=row, column=col, sticky="w", padx=(0, 6), pady=2)
+            scale = ttk.Scale(mixes, from_=0, to=maximum, variable=var, command=self._mix_changed)
+            scale.grid(row=row, column=col + 1, columnspan=4 if row else 1, sticky="ew", padx=4)
+            readout = ttk.Label(mixes, textvariable=pct, width=5)
+            readout.grid(row=row, column=5 if row else col + 2, padx=(2, 8))
+            self._tip(tip, label, scale, readout)
+            if row:
+                self.baked_scale = scale
+                scale.configure(state="disabled")
+        ttk.Label(main, textvariable=self.build_status).pack(anchor="w")
+        buttons = ttk.Frame(main)
+        buttons.pack(fill="x", pady=4)
+        self._button(buttons, "Build / Preview", self.build,
+                     "Apply timing, bounce-tail and reverb-generation settings, then render the three tracks for audition.", side="left")
+        self._button(buttons, "Play", self.play, "Play the current mix on repeat from the playback cursor.", side="left", padx=5)
+        self._button(buttons, "Stop", self.stop, "Stop playback at the current cursor position.", side="left")
+        self._button(buttons, "Save Mixed Loop…", self.save, "Export the current mix, including the latest EQ, as a bar-exact 24-bit WAV.", side="right")
+        ttk.Label(main, textvariable=self.status, wraplength=1000).pack(side="bottom", anchor="w", pady=(4, 0))
+        tracks = ttk.Frame(main)
+        tracks.pack(fill="both", expand=True)
+        tracks.columnconfigure(0, weight=1)
+        self.original_canvas = tk.Canvas(tracks, height=85, background="#101923", highlightthickness=0)
+        self.baked_canvas = tk.Canvas(tracks, height=85, background="#101923", highlightthickness=0)
+        self.reverb_canvas = tk.Canvas(tracks, height=175, background="#101923", highlightthickness=0)
+        self.canvases = (self.original_canvas, self.baked_canvas, self.reverb_canvas)
+        for row, (canvas, tip) in enumerate(zip(self.canvases, (
+                "Green waveform: audible original section. Top numbers are time in bars. Click a bar to seek.",
+                "Blue waveform: audible bounced ring-out folded into the intro. Enable Logic tail bars and build to hear it. Click any bar to seek.",
+                "Purple waveform: generated reverb across the loop. Amber line: live stereo-average frequency spectrum (Hz along bottom, dBFS at right). Dashed amber lines mark the cuts. Click a bar to seek."))):
+            tracks.rowconfigure(row, weight=2 if row == 2 else 1, minsize=110 if row == 2 else 55)
+            canvas.grid(row=row, column=0, sticky="nsew", pady=2)
             canvas.bind("<Configure>", lambda _e: self.draw_tracks())
             canvas.bind("<Button-1>", self.seek_click)
-        ttk.Label(main, textvariable=self.status, wraplength=1000).pack(anchor="w", pady=(4, 0))
+            self._tip(tip, canvas)
+
+    def _tail_tip(self):
+        if self.baked_scale.instate(["disabled"]):
+            return ("Bounced audio tail is disabled. Choose a positive Logic tail bars value, make sure "
+                    "the WAV has enough extra audio after the loop, then click Build / Preview.")
+        return ("Adjust bounced ring-out level from 0–100% in real time. The first 10 ms matches the "
+                "original at the seam to avoid a click.")
 
     def settings(self):
         v = self.values
@@ -580,21 +741,88 @@ class TrackLoopMakerUI:
             extra_reverb_bridge_bars=float(v["bridge"].get()),
             extra_reverb_wet=float(v["wet"].get()),
             extra_reverb_decay=float(v["decay"].get()),
-            # Render full-strength lanes; the two UI sliders apply their mix
-            # live during playback and to the saved final mix.
-            original_layer_gain=1.0,
-            reverb_layer_gain=1.0,
+            original_layer_gain=1.0, reverb_layer_gain=1.0,
             reverb_low_cut_hz=float(v["low"].get()), reverb_high_cut_hz=float(v["high"].get()),
         )
 
+    def _settings_changed(self, *_args):
+        self.build_status.set("Settings changed. Click Build / Preview (or press Enter) to apply.")
+
+    def _current_eq(self):
+        return tuple(float(self.values[key].get()) for key in ("low", "high"))
+
+    def _set_eq(self, low, high):
+        max_low = min(self.eq_max / 1.01, self.sample_rate * 0.449 if self.sample_rate else self.eq_max)
+        high = float(np.clip(high, 20.2, self.eq_max))
+        low = float(np.clip(low, 20, min(max_low, high / 1.01)))
+        self.values["low"].set(f"{low:.8g}")
+        self.values["high"].set(f"{high:.8g}")
+        for key, value in (("low", low), ("high", high)):
+            self.eq_positions[key].set(math.log10(value))
+            self.eq_labels[key].set(f"{value:,.0f} Hz" if value < 1000 else f"{value / 1000:.2f} kHz")
+
+    def _eq_changed(self, key, value):
+        low, high = self._current_eq()
+        frequency = 10 ** float(value)
+        if key == "low":
+            low = min(frequency, high / 1.01)
+        else:
+            high = max(frequency, low * 1.01)
+        self._set_eq(low, high)
+        self.eq_error = None
+        if self.eq_cache is not None and self._current_eq() != self.applied_eq:
+            self.eq_status.set("Updating reverb EQ…")
+        self._draw_spectrum()
+
+    def _poll_eq(self):
+        if self.eq_job is not None:
+            cache, cuts, future = self.eq_job
+            if not future.done():
+                return
+            self.eq_job = None
+            if cache is self.eq_cache and (cuts == self._current_eq() or self.applied_eq != self._current_eq()):
+                try:
+                    self._apply_eq(future.result(), cuts)
+                except Exception as exc:
+                    self.eq_error = cuts
+                    self.eq_status.set(f"EQ update failed: {exc}")
+        cuts = self._current_eq()
+        if self.eq_cache is not None and cuts != self.applied_eq and cuts != self.eq_error:
+            self.eq_job = (self.eq_cache, cuts, self.executor.submit(self.eq_cache.render, *cuts))
+
+    def _apply_eq(self, reverb, cuts):
+        self.reverb = np.asarray(reverb, dtype=np.float32)
+        self.applied_eq = cuts
+        self._update_mix()
+        self.draw_tracks()
+        if cuts == self._current_eq():
+            self.eq_status.set("EQ applied live to generated reverb.")
+
     def open_file(self):
         path = filedialog.askopenfilename(filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")])
-        if not path: return
+        if not path:
+            return
         try:
+            audio, sample_rate = sf.read(path, dtype="float32", always_2d=True)
+            if sample_rate <= 45:
+                raise ValueError("Audio sample rate is too low for the reverb EQ.")
             self.stop()
-            self.audio, self.sample_rate = sf.read(path, dtype="float32", always_2d=True)
-            self.input_path = Path(path); self.filename.configure(text=self.input_path.name)
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
+            self.audio, self.sample_rate = audio, sample_rate
+            self.eq_max = min(20000.0, sample_rate * 0.49)
+            for scale in self.eq_scales.values():
+                scale.configure(to=math.log10(self.eq_max))
+            self._set_eq(*self._current_eq())
+            self.input_path = Path(path)
+            self.filename.configure(text=self.input_path.name)
             self.original = self.reverb = self.baked_transition = self.mix = None
+            self.lane_audio = (None, None, None)
+            self.eq_cache = self.applied_eq = self.eq_error = None
+            self.baked_scale.configure(state="disabled")
+            self.build_status.set("Build / Preview applies timing and reverb settings.")
+            self.eq_status.set("EQ applies live after building generated reverb.")
             self.status.set(f"Loaded {len(self.audio) / self.sample_rate:.2f}s. Set the section bars and build.")
             self.draw_tracks()
         except Exception as exc:
@@ -602,22 +830,28 @@ class TrackLoopMakerUI:
 
     def build(self):
         if self.audio is None:
-            messagebox.showinfo("Choose audio", "Open a Logic bounce WAV first."); return
+            messagebox.showinfo("Choose audio", "Open a Logic bounce WAV first.")
+            return
         self.stop()
         try:
-            self.original, self.reverb, self.baked_transition, info = make_tracks(
-                self.audio, self.sample_rate, **self.settings()
-            )
-            self.baked_fade_frames = int(info["fade_frames"])
-            self._update_mix()
+            cache = []
+            settings = self.settings()
+            original, reverb, baked, info = make_tracks(self.audio, self.sample_rate, **settings, eq_cache=cache)
+            # The GUI sets the final peak protection after its live faders.
+            gain = info["output_gain"]
+            self.original, self.reverb, self.baked_transition = original / gain, reverb / gain, baked / gain
+            self.eq_cache = cache[0] if cache else None
+            self.applied_eq = self._current_eq()
+            self.eq_error = None
+            self.built_bars = settings["bars"]
+            self.baked_fade_frames = int(info["fade_frames"]) if settings["crossfade_bars"] > 0 else 0
+            self.baked_scale.configure(state="normal" if self.baked_fade_frames else "disabled")
+            self.build_status.set("Bounced tail enabled." if self.baked_fade_frames else "Bounced tail off (Logic tail bars = 0).")
+            self.eq_status.set("EQ applied live to generated reverb." if self.eq_cache else "Generated reverb is off (Reverb wet = 0).")
             self.position = 0
+            self._update_mix()
             self.draw_tracks()
-            self.status.set(
-                f"Built {info['section_seconds']:.2f}s / {self.values['bars'].get()} bars. "
-                f"Logic tail crossfades over {self.values['baked'].get()} bar(s); generated reverb bridges "
-                f"the intro for {self.values['bridge'].get()} bar(s). "
-                "Click any bar on either lane to jump."
-            )
+            self.status.set(f"Built {info['section_seconds']:.2f}s / {self.built_bars:g} bars. Click any lane to seek.")
         except Exception as exc:
             messagebox.showerror("Could not build loop", str(exc))
 
@@ -626,147 +860,241 @@ class TrackLoopMakerUI:
         self.reverb_pct.set(f"{round(self.reverb_mix.get() * 100)}%")
         self.baked_pct.set(f"{round(self.baked_mix.get() * 100)}%")
         self._update_mix()
+        if self.mix is not None:
+            self.draw_tracks()
 
     def _update_mix(self):
         if self.original is None or self.reverb is None:
             return
-        baked_gain = np.full(len(self.baked_transition), float(self.baked_mix.get()), dtype=np.float64)
-        fade = min(self.baked_fade_frames, len(baked_gain))
+        original = self.original * self.original_mix.get()
+        reverb = self.reverb * self.reverb_mix.get()
+        baked = self.baked_transition * self.baked_mix.get()
+        fade = min(self.baked_fade_frames, round(0.01 * self.sample_rate))
         if fade > 1:
-            phase = np.linspace(0.0, math.pi / 2.0, fade, endpoint=True)
-            # At the wrap point the tail must match the original's level, then
-            # it glides to the tail slider's setting across the fade.
-            tail = float(self.baked_mix.get())
-            baked_gain[:fade] = tail + (float(self.original_mix.get()) - tail) * np.cos(phase) ** 2
-        mixed = (self.original * float(self.original_mix.get()) +
-                 self.baked_transition * baked_gain[:, None] +
-                 self.reverb * float(self.reverb_mix.get()))
-        peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
+            phase = np.linspace(0, math.pi / 2, fade)
+            tail = self.baked_mix.get()
+            baked[:fade] = self.baked_transition[:fade] * (tail + (self.original_mix.get() - tail) * np.cos(phase) ** 2)[:, None]
+        mixed = original + baked + reverb
+        peak = float(np.max(np.abs(mixed)))
         if peak > 0.999:
-            mixed *= 0.999 / peak
+            gain = 0.999 / peak
+            mixed *= gain
+            original *= gain
+            baked *= gain
+            reverb *= gain
+        self.lane_audio = original, baked, reverb
         with self.lock:
+            if self.playing and self.mix is not None and len(self.mix) == len(mixed):
+                self.previous_mix = self.mix
+                self.crossfade_left = max(1, round(0.01 * self.sample_rate))
             self.mix = np.asarray(mixed, dtype=np.float32)
 
     def _callback(self, outdata, frames, _time_info, _status):
-        if not self.playing or self.mix is None:
-            outdata.fill(0); return
         with self.lock:
-            n = len(self.mix); pos = self.position
-            outdata[:] = self.mix[(np.arange(frames, dtype=np.int64) + pos) % n]
-            self.position = (pos + frames) % n
+            if not self.playing or self.mix is None:
+                outdata.fill(0)
+                return
+            n = len(self.mix)
+            indices = (np.arange(frames, dtype=np.int64) + self.position) % n
+            outdata[:] = self.mix[indices]
+            self.position = (self.position + frames) % n
+            total = max(1, round(0.01 * self.sample_rate))
+            if self.crossfade_left and self.previous_mix is not None:
+                count = min(frames, self.crossfade_left)
+                weight = (np.arange(count) + total - self.crossfade_left) / total
+                outdata[:count] = (self.previous_mix[indices[:count]] * (1 - weight[:, None]) +
+                                   outdata[:count] * weight[:, None])
+                self.crossfade_left -= count
+                if not self.crossfade_left:
+                    self.previous_mix = None
             if self.fade_left > 0:
-                total = round(0.01 * self.sample_rate)
                 count = min(frames, self.fade_left)
-                done = total - self.fade_left
-                outdata[:count] *= (np.arange(done, done + count) / total)[:, None]
+                outdata[:count] *= ((np.arange(count) + total - self.fade_left) / total)[:, None]
                 self.fade_left -= count
 
     def play(self):
-        if self.mix is None: self.build()
-        if self.mix is None: return
+        if self.mix is None:
+            self.build()
+        if self.mix is None:
+            return
         if sd is None:
-            messagebox.showerror("Playback unavailable", "Install sounddevice: pip install sounddevice"); return
+            messagebox.showerror("Playback unavailable", "Install sounddevice: pip install sounddevice")
+            return
         try:
             if self.stream is None:
                 self.stream = sd.OutputStream(samplerate=self.sample_rate, channels=2,
                                               dtype="float32", callback=self._callback)
             if not self.playing:
-                self.fade_left = round(0.01 * self.sample_rate)
+                self.fade_left = max(1, round(0.01 * self.sample_rate))
             self.playing = True
-            if not self.stream.active: self.stream.start()
-            self._animate()
-            self.status.set("Playing both tracks. The Logic tail stays at seam level; the reverb slider controls added reverb.")
+            if not self.stream.active:
+                self.stream.start()
+            self.status.set("Playing loop. Mix and EQ sliders apply live.")
         except Exception as exc:
-            self.playing = False; messagebox.showerror("Playback unavailable", str(exc))
+            self.playing = False
+            messagebox.showerror("Playback unavailable", str(exc))
 
     def stop(self):
         self.playing = False
         if self.stream is not None:
-            try: self.stream.stop()
-            except Exception: pass
-        for canvas, item in zip((self.original_canvas, self.reverb_canvas), self.playheads):
-            try: canvas.itemconfigure(item, state="hidden")
-            except Exception: pass
+            try:
+                self.stream.stop()
+            except Exception:
+                pass
+        with self.lock:
+            self.previous_mix = None
+            self.crossfade_left = 0
+        self._update_playheads()
         self.status.set("Stopped.")
 
+    def close(self):
+        self.root.after_cancel(self.timer)
+        self.stop()
+        if self.stream is not None:
+            self.stream.close()
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        self.root.destroy()
+
     def seek_click(self, event):
-        if self.mix is None: self.build()
-        if self.mix is None: return
-        fraction = float(np.clip((event.x - 15) / max(1, event.widget.winfo_width() - 30), 0, 1))
-        bars = float(self.values["bars"].get())
-        bar = min(max(0, int(fraction * bars)), max(0, math.ceil(bars) - 1))
+        if self.mix is None:
+            self.build()
+        if self.mix is None:
+            return
+        left, right, _, _ = self._plot_bounds(event.widget)
+        fraction = float(np.clip((event.x - left) / (right - left), 0, 1))
+        bars = self.built_bars
+        bar = min(int(fraction * bars), math.ceil(bars) - 1)
         with self.lock:
             self.position = round(bar / bars * len(self.mix)) % len(self.mix)
-            self.fade_left = round(0.01 * self.sample_rate)
+            self.fade_left = max(1, round(0.01 * self.sample_rate))
         self._update_playheads()
-        if not self.playing: self.play()
+        self._draw_spectrum()
+        if not self.playing:
+            self.play()
         self.status.set(f"Jumped to bar {bar + 1}.")
 
-    def _animate(self):
-        if not self.playing: return
-        self._update_playheads()
-        self.root.after(30, self._animate)
+    def _tick(self):
+        self._poll_eq()
+        if self.playing:
+            self._update_playheads()
+            self._draw_spectrum()
+        self.timer = self.root.after(50, self._tick)
+
+    def _plot_bounds(self, canvas):
+        width, height = max(canvas.winfo_width(), 130), max(canvas.winfo_height(), 45)
+        return 42, width - 57, 32, max(44, height - (25 if canvas is self.reverb_canvas else 10))
 
     def _update_playheads(self):
-        if self.mix is None: return
-        with self.lock: fraction = self.position / max(1, len(self.mix))
-        for canvas, item in zip((self.original_canvas, self.reverb_canvas), self.playheads):
-            x = 15 + fraction * (max(canvas.winfo_width(), 100) - 30)
-            canvas.coords(item, x, 25, x, max(30, canvas.winfo_height() - 12))
+        if self.mix is None:
+            return
+        with self.lock:
+            fraction = self.position / len(self.mix)
+        for canvas, item in zip(self.canvases, self.playheads):
+            left, right, top, bottom = self._plot_bounds(canvas)
+            x = left + fraction * (right - left)
+            canvas.coords(item, x, top, x, bottom)
             canvas.itemconfigure(item, state="normal")
 
     def draw_tracks(self):
         self.playheads = []
-        self._draw_lane(self.original_canvas, self.original, "ORIGINAL / SOURCE", "#58c6a7")
-        reverb_lane = None if self.reverb is None else self.reverb + self.baked_transition
-        self._draw_lane(self.reverb_canvas, reverb_lane, "REVERB / TRANSITION (includes Logic tail)", "#bd9be1",
-                        fill_height=True)
-        if self.playing: self._update_playheads()
+        for canvas, audio, label, colour in zip(self.canvases, self.lane_audio,
+                ("ORIGINAL / SOURCE", "BOUNCED AUDIO TAIL", "GENERATED REVERB"),
+                ("#58c6a7", "#75b7ff", "#bd9be1")):
+            self._draw_lane(canvas, audio, label, colour)
+        self._update_playheads()
+        self._draw_spectrum()
 
-    def _draw_lane(self, canvas, audio, label, color, fill_height=False):
+    def _draw_lane(self, canvas, audio, label, colour):
         canvas.delete("all")
-        w, h = max(canvas.winfo_width(), 100), max(canvas.winfo_height(), 100)
-        top, bottom = 30, h - 12; mid = (top + bottom) / 2
-        canvas.create_text(12, 8, anchor="nw", fill="#dbe7f2", text=label)
+        left, right, top, bottom = self._plot_bounds(canvas)
+        mid = (top + bottom) / 2
+        canvas.create_text(left, 9, anchor="w", fill="#dbe7f2", text=label)
         if audio is None:
-            canvas.create_text(w / 2, h / 2, fill="#90a4b8", text="Build the loop to render this track")
+            canvas.create_text((left + right) / 2, mid, fill="#90a4b8", text="Build the loop to render this track")
             return
-        mono = audio.mean(axis=1)
-        loudest = float(np.max(np.abs(mono))) if len(mono) else 0.0
-        if fill_height and loudest > 1e-6:
-            # Zoom so the loudest point reaches the edges; the label says how far.
-            mono = mono / loudest
-            canvas.create_text(w - 12, 8, anchor="ne", fill="#90a4b8",
-                               text=f"zoomed ×{1.0 / loudest:.1f}")
-        stride = max(1, len(mono) // min(w - 30, 1400))
-        upper, lower = [], []
-        for i in range(0, len(mono), stride):
-            part = mono[i:i + stride]; peak = float(np.max(np.abs(part))) if len(part) else 0.0
-            x = 15 + i / max(1, len(mono) - 1) * (w - 30)
-            upper.extend((x, mid - peak * (mid - top))); lower.extend((x, mid + peak * (bottom - mid)))
-        try:
-            bars = float(self.values["bars"].get())
-            for b in range(math.ceil(bars) + 1):
-                x = 15 + (w - 30) * min(b / bars, 1.0)
-                canvas.create_line(x, top, x, bottom, fill="#35485a", dash=(2, 4))
-                if b < bars:
-                    canvas.create_text(x + 3, top + 1, anchor="nw", fill="#afbece", text=str(b + 1), font=("TkDefaultFont", 8))
-        except Exception: pass
-        canvas.create_line(*upper, fill=color); canvas.create_line(*lower, fill=color)
-        canvas.create_line(15, mid, w - 15, mid, fill="#304151")
-        self.playheads.append(canvas.create_line(15, top, 15, bottom, fill="#ffe66d", width=2, state="hidden"))
+        for bar in range(math.ceil(self.built_bars) + 1):
+            x = left + (right - left) * min(bar / self.built_bars, 1)
+            canvas.create_line(x, top, x, bottom, fill="#35485a", dash=(2, 4))
+            if bar < self.built_bars:
+                canvas.create_text(x + 3, top - 3, anchor="sw", fill="#afbece", text=str(bar + 1), font=("TkDefaultFont", 8))
+        amplitude = np.max(np.abs(audio), axis=1)
+        peak = float(amplitude.max())
+        zoom = 1.0 if canvas is self.original_canvas else 1.0 / max(peak, 0.04)
+        db = 20 * math.log10(peak) if peak else -math.inf
+        level = f"{db:.1f} dBFS" if peak else "silent"
+        canvas.create_text(right, 9, anchor="e", fill="#90a4b8",
+                           text=f"Peak {level} · ×{zoom:.1f}")
+        if canvas is self.baked_canvas and not self.baked_fade_frames:
+            canvas.create_text((left + right) / 2, mid, fill="#90a4b8",
+                               text="Tail off — set Logic tail bars > 0 and build.")
+        else:
+            stride = max(1, math.ceil(len(amplitude) / max(1, right - left)))
+            starts = np.arange(0, len(amplitude), stride)
+            peaks = np.maximum.reduceat(amplitude, starts) * zoom
+            xs = left + starts / max(1, len(amplitude) - 1) * (right - left)
+            upper = np.column_stack((xs, mid - peaks * (mid - top))).ravel()
+            lower = np.column_stack((xs, mid + peaks * (bottom - mid))).ravel()
+            if len(xs) > 1:
+                canvas.create_line(*upper, fill=colour)
+                canvas.create_line(*lower, fill=colour)
+        canvas.create_line(left, mid, right, mid, fill="#304151")
+        self.playheads.append(canvas.create_line(left, top, left, bottom, fill="#ffe66d", width=2, state="hidden"))
+
+    def _draw_spectrum(self):
+        canvas = self.reverb_canvas
+        canvas.delete("spectrum")
+        if self.lane_audio[2] is None:
+            return
+        left, right, top, bottom = self._plot_bounds(canvas)
+        colour = "#ffc36c"
+        upper = self.eq_max
+        def x_at(frequency):
+            return left + math.log10(frequency / 20) / math.log10(upper / 20) * (right - left)
+        def y_at(db):
+            return bottom - (np.clip(db, -100, 0) + 100) / 100 * (bottom - top)
+        for frequency in (20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000):
+            if frequency <= upper:
+                text = f"{frequency / 1000:g}k" if frequency >= 1000 else str(frequency)
+                canvas.create_text(x_at(frequency), bottom + 12, text=text, fill=colour,
+                                   font=("TkDefaultFont", 8), tags="spectrum")
+        canvas.create_text(right + 8, bottom + 12, text="Hz", anchor="w", fill=colour, tags="spectrum")
+        for db in (0, -25, -50, -75, -100):
+            y = y_at(db)
+            canvas.create_text(right + 7, y, text=str(db), anchor="w", fill=colour,
+                               font=("TkDefaultFont", 8), tags="spectrum")
+        canvas.create_text(right + 7, top - 12, text="dBFS", anchor="w", fill=colour, tags="spectrum")
+        for name, frequency, anchor in zip(("LC", "HC"), self._current_eq(), ("ne", "nw")):
+            x = x_at(float(np.clip(frequency, 20, upper)))
+            canvas.create_line(x, top, x, bottom, fill=colour, dash=(3, 4), tags="spectrum")
+            canvas.create_text(x, top + 3, text=name, anchor=anchor, fill=colour, tags="spectrum")
+        audio = self.lane_audio[2]
+        with self.lock:
+            position = self.position
+        db = _spectrum_db(audio, self.sample_rate, position, self.spectrum_window,
+                          upper, max(2, int(right - left)))
+        coords = np.column_stack((np.linspace(left, right, len(db)), y_at(db))).ravel()
+        canvas.create_line(*coords, fill=colour, width=2, tags="spectrum")
+        if len(self.playheads) == 3:
+            canvas.tag_raise(self.playheads[2])
 
     def save(self):
-        if self.mix is None: self.build()
-        if self.mix is None: return
+        if self.mix is None:
+            self.build()
+        if self.mix is None:
+            return
         default = self.input_path.stem + "_loop.wav" if self.input_path else "seamless_loop.wav"
         path = filedialog.asksaveasfilename(defaultextension=".wav", initialfile=default,
                                             filetypes=[("24-bit WAV", "*.wav")])
         if path:
             try:
+                cuts = self._current_eq()
+                if self.eq_cache is not None and cuts != self.applied_eq:
+                    self._apply_eq(self.eq_cache.render(*cuts), cuts)
                 sf.write(path, self.mix, self.sample_rate, subtype="PCM_24")
                 self.status.set(f"Saved mixed loop to {path}")
-            except Exception as exc: messagebox.showerror("Could not save", str(exc))
+            except Exception as exc:
+                messagebox.showerror("Could not save", str(exc))
+
 
 
 def run_cli(args: argparse.Namespace) -> int:
